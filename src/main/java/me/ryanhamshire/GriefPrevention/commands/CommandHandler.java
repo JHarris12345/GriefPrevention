@@ -791,6 +791,7 @@ public class CommandHandler {
             } catch (IllegalArgumentException ignored) {}
 
             OfflinePlayer otherPlayer = (uuid == null) ? plugin.resolvePlayerByName(args[0]) : Bukkit.getOfflinePlayer(uuid);
+            String typedName = (uuid == null) ? args[0] : null;
 
             if (otherPlayer.getUniqueId().equals(player.getUniqueId()) && !plugin.dataStore.isBypassing(player.getUniqueId())) {
                 player.sendMessage(Utils.colour("&cYou can't untrust yourself"));
@@ -811,11 +812,14 @@ public class CommandHandler {
                     return true;
                 }
 
+                UUID targetID = resolveClaimMemberID(claim, otherPlayer.getUniqueId(), typedName);
+                String targetName = claimMemberName(targetID, otherPlayer, typedName);
+
                 ClaimRole senderRole = claim.getPlayerRole(player.getUniqueId());
-                ClaimRole targetRole = claim.getPlayerRole(otherPlayer.getUniqueId());
+                ClaimRole targetRole = claim.getPlayerRole(targetID);
 
                 if (targetRole == ClaimRole.PUBLIC) {
-                    GriefPrevention.sendMessage(player, TextMode.Err, "" + otherPlayer.getName() + " is not a member of this claim");
+                    GriefPrevention.sendMessage(player, TextMode.Err, "" + targetName + " is not a member of this claim");
                     return true;
                 }
 
@@ -824,15 +828,16 @@ public class CommandHandler {
                     return true;
                 }
 
-                claim.members.remove(otherPlayer.getUniqueId());
+                claim.members.remove(targetID);
 
-                player.sendMessage(Utils.colour("&aYou removed " + otherPlayer.getName() + " from this claim"));
-                if (otherPlayer.isOnline()) {
-                    otherPlayer.getPlayer().sendMessage(Utils.colour("&a" + player.getName() + " removed you from their claim"));
+                player.sendMessage(Utils.colour("&aYou removed " + targetName + " from this claim"));
+                Player targetOnline = Bukkit.getPlayer(targetID);
+                if (targetOnline != null) {
+                    targetOnline.sendMessage(Utils.colour("&a" + player.getName() + " removed you from their claim"));
                 }
 
                 // Log it
-                MemberModificationLogs.logToFile(player.getName() + " untrusted " + otherPlayer.getName() + " on claim " + claim.id, true);
+                MemberModificationLogs.logToFile(player.getName() + " untrusted " + targetName + " on claim " + claim.id, true);
 
                 // save changes
                 plugin.dataStore.saveClaim(claim);
@@ -841,26 +846,49 @@ public class CommandHandler {
             } else {
                 PlayerData playerData = plugin.dataStore.getPlayerData(player.getUniqueId());
                 Vector<Claim> claims = playerData.getClaims(true);
+                UUID lastTargetID = otherPlayer.getUniqueId();
+                int removedFrom = 0;
+                int blockedByRole = 0;
 
                 for (Claim claim : claims) {
+                    UUID targetID = resolveClaimMemberID(claim, otherPlayer.getUniqueId(), typedName);
                     ClaimRole senderRole = claim.getPlayerRole(player.getUniqueId());
-                    ClaimRole targetRole = claim.getPlayerRole(otherPlayer.getUniqueId());
+                    ClaimRole targetRole = claim.getPlayerRole(targetID);
 
                     if (targetRole == ClaimRole.PUBLIC) continue;
-                    if (ClaimRole.isRole1HigherThanRole2(targetRole, senderRole) && !plugin.dataStore.isBypassing(player.getUniqueId())) continue;
+                    if (ClaimRole.isRole1HigherThanRole2(targetRole, senderRole) && !plugin.dataStore.isBypassing(player.getUniqueId())) {
+                        blockedByRole++;
+                        continue;
+                    }
 
-                    claim.members.remove(otherPlayer.getUniqueId());
+                    claim.members.remove(targetID);
+                    lastTargetID = targetID;
+                    removedFrom++;
 
                     // Log it
-                    MemberModificationLogs.logToFile(player.getName() + " untrusted " + otherPlayer.getName() + " on claim " + claim.id, true);
+                    MemberModificationLogs.logToFile(player.getName() + " untrusted " + claimMemberName(targetID, otherPlayer, typedName) + " on claim " + claim.id, true);
 
                     // save changes
                     plugin.dataStore.saveClaim(claim);
                 }
 
-                player.sendMessage(Utils.colour("&aYou removed " + otherPlayer.getName() + " from &lall&a of your claims."));
-                if (otherPlayer.isOnline()) {
-                    otherPlayer.getPlayer().sendMessage(Utils.colour("&a" + player.getName() + " removed you from all of their claims"));
+                String targetName = claimMemberName(lastTargetID, otherPlayer, typedName);
+
+                // Saying "removed from all of your claims" when nothing was removed is how an untrust that
+                // matched nobody still read as a success (the skyblock-style ghost member left in the list)
+                if (removedFrom == 0) {
+                    if (blockedByRole > 0) {
+                        GriefPrevention.sendMessage(player, TextMode.Err, "You cannot untrust someone who has the same or higher role than you");
+                    } else {
+                        GriefPrevention.sendMessage(player, TextMode.Err, "" + targetName + " is not a member of any of your claims");
+                    }
+                    return true;
+                }
+
+                player.sendMessage(Utils.colour("&aYou removed " + targetName + " from &l" + removedFrom + "&a of your claims."));
+                Player targetOnline = Bukkit.getPlayer(lastTargetID);
+                if (targetOnline != null) {
+                    targetOnline.sendMessage(Utils.colour("&a" + player.getName() + " removed you from all of their claims"));
                 }
             }
 
@@ -2072,5 +2100,35 @@ public class CommandHandler {
         } catch (IllegalArgumentException e) {
             return null;
         }
+    }
+
+    /**
+     * The id to act on for a name typed into /untrust, resolved against the claim's OWN member list.
+     * <p>
+     * resolvePlayerByName() can only answer with the offline-mode id it makes up out of the name once that
+     * player has been away longer than Advanced.OfflinePlayer_cache_days (90), because the startup name
+     * cache skips anyone older than that. That made-up id is in nobody's claim, so the untrust removed
+     * nothing while still telling the player it had removed them: claim 271497 on Survival, 2026-11-22,
+     * where a Bedrock account last seen in May stayed in the member list through repeated untrusts.
+     * The members GUI and /trustlist both name members with Bukkit.getOfflinePlayer(id).getName(), so
+     * match the typed name the same way: whatever a claim shows by name can be untrusted by that name.
+     */
+    private static UUID resolveClaimMemberID(Claim claim, UUID resolvedID, String typedName) {
+        if (typedName == null || claim.members.containsKey(resolvedID)) return resolvedID;
+
+        for (UUID memberID : claim.members.keySet()) {
+            String memberName = Bukkit.getOfflinePlayer(memberID).getName();
+            if (memberName != null && memberName.equalsIgnoreCase(typedName)) return memberID;
+        }
+
+        return resolvedID;
+    }
+
+    /** The best name we have for an untrust target, for the message and the log line. */
+    private static String claimMemberName(UUID targetID, OfflinePlayer resolved, String typedName) {
+        String name = Bukkit.getOfflinePlayer(targetID).getName();
+        if (name != null) return name;
+        if (resolved.getName() != null) return resolved.getName();
+        return (typedName != null) ? typedName : targetID.toString();
     }
 }

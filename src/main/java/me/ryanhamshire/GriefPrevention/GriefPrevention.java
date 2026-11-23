@@ -1348,6 +1348,18 @@ public class GriefPrevention extends JavaPlugin {
             return Bukkit.getOfflinePlayer(uuid);
         }
 
+        // Not in our own cache. The server keeps its own profile cache (usercache.json), which holds every
+        // account that has ever joined, including Bedrock accounts whose only name we know is the Floodgate
+        // one, and does not expire at OfflinePlayer_cache_days like the map above does. Ask it before
+        // falling back, because the fallback does NOT look anyone up: on a backend behind the proxy
+        // Bukkit.getOfflinePlayer(name) just hashes the name into an offline-mode id that belongs to
+        // nobody, which then gets trusted/untrusted instead of the real account
+        OfflinePlayer cached = Bukkit.getOfflinePlayerIfCached(name);
+        if (cached != null) {
+            cacheUUIDNamePair(cached.getUniqueId(), name);
+            return cached;
+        }
+
         // The UUID isn't cached so get the offline player from the name and then cache it
         OfflinePlayer player = Bukkit.getOfflinePlayer(name);
         cacheUUIDNamePair(player.getUniqueId(), name);
