@@ -398,19 +398,106 @@ public abstract class DataStore {
             newOwnerData = this.getPlayerData(event.getNewOwner());
         }
 
+        //get both claim lists before the owner changes. A list that isn't loaded yet is built from the claims the
+        //player owns right now, so loading the new owner's afterwards would already include this claim and adding it
+        //below would count it twice
+        List<Claim> oldOwnerClaims = ownerData == null ? null : ownerData.getClaims(true);
+        List<Claim> newOwnerClaims = newOwnerData == null ? null : newOwnerData.getClaims(true);
+
         //transfer
         claim.ownerID = event.getNewOwner();
         claim.members.remove(event.getNewOwner());
         this.saveClaim(claim);
 
-        //adjust blocks and other records
-        if (ownerData != null) {
-            ownerData.getClaims(true).remove(claim);
+        //subdivisions hold their own copy of the owner, and it's what decides who has the owner role in them
+        for (Claim child : claim.children) {
+            child.ownerID = event.getNewOwner();
+            child.members.remove(event.getNewOwner());
+            this.saveClaim(child);
         }
 
-        if (newOwnerData != null) {
-            newOwnerData.getClaims(true).add(claim);
+        //adjust blocks and other records
+        if (oldOwnerClaims != null) {
+            oldOwnerClaims.remove(claim);
+            oldOwnerClaims.removeAll(claim.children);
         }
+
+        if (newOwnerClaims != null) {
+            newOwnerClaims.add(claim);
+        }
+    }
+
+    /**
+     * Moves everything one account has in claim blocks to another, apart from the free starting blocks every account
+     * gets (both accounts were given those, and leaving them behind means a second run moves nothing).
+     * <p>
+     * Call this BEFORE moving the claims. Loading the claim list of a player who has less blocks than claimed land
+     * tops them up (fixNegativeClaimblockAmounts), so moving the claims first would hand the new account free blocks
+     * and then these on top. Only changes the data in memory, the caller saves both players when it's finished.
+     *
+     * @return the number of claim blocks moved
+     */
+    synchronized public long transferClaimBlocks(UUID fromID, UUID toID) {
+        PlayerData fromData = this.getPlayerData(fromID);
+        PlayerData toData = this.getPlayerData(toID);
+
+        int startingBlocks = GriefPrevention.instance.config_claims_initialBlocks;
+        long moving = (long) fromData.getAccruedClaimBlocks() - startingBlocks + fromData.getBonusClaimBlocks();
+        if (moving <= 0) return 0;
+
+        //fill the accrued blocks up to the limit and put the rest in bonus blocks, which have no limit, so none are lost
+        long accruedSpace = Math.max(0, (long) toData.getAccruedClaimBlocksLimit() - toData.getAccruedClaimBlocks());
+        long earned = Math.max(0, (long) fromData.getAccruedClaimBlocks() - startingBlocks);
+        long toAccrued = Math.min(Math.min(earned, moving), accruedSpace);
+        long newBonus = Math.min(Integer.MAX_VALUE, toData.getBonusClaimBlocks() + moving - toAccrued);
+
+        toData.setAccruedClaimBlocks((int) (toData.getAccruedClaimBlocks() + toAccrued));
+        toData.setBonusClaimBlocks((int) newBonus);
+        fromData.setAccruedClaimBlocks(startingBlocks);
+        fromData.setBonusClaimBlocks(0);
+
+        return moving;
+    }
+
+    /**
+     * Swaps one account for another on every claim it's trusted on but doesn't own, subdivisions included. The new
+     * account gets the same role, or keeps its own if that one is higher. The iCoins the old account spent on claims
+     * move too, because they are refunded to whoever is recorded there if the claim is ever deleted.
+     *
+     * @return the number of claims and subdivisions the old account was trusted on
+     */
+    synchronized public int transferTrust(UUID fromID, UUID toID) {
+        int swapped = 0;
+
+        for (Claim claim : this.claimMap.values()) {
+            ClaimRole role = claim.members.get(fromID);
+            Long iCoins = claim.spentICoins.get(fromID);
+            if (role == null && iCoins == null) continue;
+
+            try {
+                if (role != null) {
+                    claim.members.remove(fromID);
+
+                    //the owner is never listed as a member of their own claim
+                    ClaimRole currentRole = claim.members.get(toID);
+                    if (!toID.equals(claim.getOwnerID()) && (currentRole == null || ClaimRole.isRole1HigherThanRole2(role, currentRole))) {
+                        claim.members.put(toID, role);
+                    }
+                }
+
+                if (iCoins != null) {
+                    claim.spentICoins.remove(fromID);
+                    claim.spentICoins.merge(toID, iCoins, Long::sum);
+                }
+
+                this.saveClaim(claim);
+                if (role != null) swapped++;
+            } catch (Exception e) {
+                GriefPrevention.AddLogEntry("Failed to swap " + fromID + " for " + toID + " on claim " + claim.id + ": " + e);
+            }
+        }
+
+        return swapped;
     }
 
     //adds a claim to the datastore, making it an effective claim

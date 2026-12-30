@@ -551,9 +551,12 @@ public class CommandHandler {
             return true;
         }
 
-        // transferallclaims <fromUUID> <toUUID>
+        // transferallclaims <fromUUID> <toUUID> [-includeTrusted]
         else if (cmd.getName().equalsIgnoreCase("transferallclaims")) {
-            if (args.length != 2) return false;
+            // Anything else in third place is a typo of the flag, so show the usage rather than quietly leave the
+            // trusted claims behind
+            boolean includeTrusted = args.length == 3 && args[2].equalsIgnoreCase("-includeTrusted");
+            if (args.length != 2 && !includeTrusted) return false;
 
             // UUIDs only, deliberately with no name fallback. Resolving a name goes through a Mojang lookup, and for
             // an account renamed since it last joined (the usual shape of a hacked-account transfer) that lookup fails
@@ -562,7 +565,7 @@ public class CommandHandler {
             UUID toUUID = parseUUID(args[1]);
 
             if (fromUUID == null || toUUID == null) {
-                sender.sendMessage(Utils.colour("&cUsage: /transferallclaims <fromUUID> <toUUID>. Both arguments must be UUIDs, player names are not accepted"));
+                sender.sendMessage(Utils.colour("&cUsage: /transferallclaims <fromUUID> <toUUID> [-includeTrusted]. The accounts must be UUIDs, player names are not accepted"));
                 return true;
             }
 
@@ -575,26 +578,45 @@ public class CommandHandler {
             String toName = GriefPrevention.lookupPlayerName(toUUID);
 
             PlayerData fromData = plugin.dataStore.getPlayerData(fromUUID);
+            PlayerData toData = plugin.dataStore.getPlayerData(toUUID);
+
             // Copy the list: changeClaimOwner removes the claim from the source's list as it goes.
-            // Top-level claims only, subdivisions follow their parent's owner and can't be transferred directly
+            // Top-level claims only, subdivisions follow their parent's owner and can't be transferred directly (a list
+            // that was already loaded can have them in it whatever is asked for here)
             List<Claim> claims = new ArrayList<>(fromData.getClaims(false));
+            claims.removeIf(claim -> claim.parent != null);
             int transferred = 0;
+
+            // The blocks go before the claims, see transferClaimBlocks
+            long blocksMoved = plugin.dataStore.transferClaimBlocks(fromUUID, toUUID);
 
             for (Claim claim : claims) {
                 try {
                     if (claim.lesserBoundaryCorner.world == null) continue;
 
                     plugin.dataStore.changeClaimOwner(claim, toUUID);
-                    transferred++;
+
+                    // Another plugin can cancel the transfer, which changes nothing and says nothing
+                    if (toUUID.equals(claim.ownerID)) transferred++;
                 } catch (Exception e) {
                     GriefPrevention.AddLogEntry("Failed to transfer claim " + claim.id + " from " + fromName + " to " + toName + ": " + e);
                 }
             }
 
+            plugin.dataStore.savePlayerDataSync(fromUUID, fromData);
+            plugin.dataStore.savePlayerDataSync(toUUID, toData);
+
             // confirm, with the real count so a transfer that moved nothing is visible
-            String summary = "Transferred " + transferred + " of " + claims.size() + " of " + fromName + "'s claims to " + toName;
+            String summary = "Transferred " + transferred + " of " + claims.size() + " of " + fromName + "'s claims and " + String.format("%,d", blocksMoved) + " claim blocks to " + toName;
             sender.sendMessage(Utils.colour((transferred == claims.size() ? "&6" : "&c") + summary));
             GriefPrevention.AddLogEntry(summary);
+
+            if (includeTrusted) {
+                String trustSummary = "Swapped " + fromName + " for " + toName + " on " + plugin.dataStore.transferTrust(fromUUID, toUUID) + " claims they were trusted on";
+                sender.sendMessage(Utils.colour("&6" + trustSummary));
+                GriefPrevention.AddLogEntry(trustSummary);
+            }
+
             return true;
         }
 
@@ -1973,6 +1995,10 @@ public class CommandHandler {
 
     public List<String> onTabComplete(@NotNull CommandSender commandSender, @NotNull Command command, @NotNull String s, @NotNull String[] args) {
         List<String> completions = new ArrayList<>();
+
+        if (args.length == 3 && command.getName().equalsIgnoreCase("transferallclaims")) {
+            return Utils.tabComplete(args[2], List.of("-includeTrusted"));
+        }
 
         if (args.length == 1) {
             if (command.getName().equalsIgnoreCase("unlockclaimsetting")) {
