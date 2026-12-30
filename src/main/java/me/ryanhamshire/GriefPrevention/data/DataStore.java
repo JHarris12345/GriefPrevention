@@ -416,6 +416,9 @@ public abstract class DataStore {
             this.saveClaim(child);
         }
 
+        //anything unlocked with iCoins on the claim works for the new owner straight away, rather than after a restart
+        claim.addUnlocksToOwner();
+
         //adjust blocks and other records
         if (oldOwnerClaims != null) {
             oldOwnerClaims.remove(claim);

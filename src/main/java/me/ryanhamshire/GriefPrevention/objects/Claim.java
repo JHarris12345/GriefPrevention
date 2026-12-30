@@ -801,6 +801,25 @@ public class Claim {
         return DataStore.unlockedSettings.getOrDefault(ownerID, new ArrayList<>()).contains(claimSetting);
     }
 
+    /**
+     * Gives the claim's owner everything that has been unlocked on this claim with iCoins. An unlock counts across all
+     * of the owner's claims, so it's looked up per player rather than per claim, and that lookup is otherwise only
+     * filled in when claims load. Call this when a claim changes owner, or its new owner won't have them until then.
+     */
+    public void addUnlocksToOwner() {
+        if (this.ownerID == null) return; // Admin claim
+
+        List<ClaimPermission> ownerPermissions = DataStore.unlockedPermissions.computeIfAbsent(ownerID, id -> new ArrayList<>());
+        for (ClaimPermission permission : unlockedPermissions) {
+            if (!ownerPermissions.contains(permission)) ownerPermissions.add(permission);
+        }
+
+        List<ClaimSetting> ownerSettings = DataStore.unlockedSettings.computeIfAbsent(ownerID, id -> new ArrayList<>());
+        for (ClaimSetting setting : unlockedSettings) {
+            if (!ownerSettings.contains(setting)) ownerSettings.add(setting);
+        }
+    }
+
     public void setOwnerRanks(boolean save) {
         OfflinePlayer owner = Bukkit.getOfflinePlayer(this.ownerID);
         List<String> allRankPermissions = GriefPrevention.instance.getAllRequiredOwnerRanks();
